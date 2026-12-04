@@ -1,0 +1,393 @@
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlparse
+
+from fastapi import FastAPI, HTTPException, Query
+
+import all_platforms_report as scraper
+
+app = FastAPI(title="KAHE Python Hackathon Scraper", docs_url=None, redoc_url=None)
+SOURCE_NAMES = {
+    "unstop": "Unstop",
+    "devfolio": "Devfolio",
+    "devpost": "Devpost",
+    "hack2skill": "Hack2Skill",
+    "mlh": "MLH",
+    "hackerearth": "HackerEarth",
+}
+VALID_PLATFORMS = set(SOURCE_NAMES)
+CACHE_TTL_SECONDS = max(30, int(os.getenv("HACKATHON_CACHE_TTL_SECONDS", "900")))
+# Keep the synchronous API within the portal proxy's request timeout.
+scraper.TIMEOUT = max(1, float(os.getenv("HACKATHON_SOURCE_TIMEOUT_SECONDS", "3")))
+scraper.MAX_PAGES = max(1, int(os.getenv("HACKATHON_MAX_PAGES", "2")))
+_money = re.compile(r"^\s*(?:(?:₹)|(?:INR\s*)|(?:Rs\.?\s*))?\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:(?:₹)|(?:INR)|(?:Rs\.?))?\s*$", re.IGNORECASE)
+_cache_lock = threading.Lock()
+_cache = None
+_cache_created = 0.0
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _text(value):
+    if value is None:
+        return None
+    cleaned = scraper.clean_text(value)
+    if not cleaned or cleaned.lower() in {"not provided", "none", "null"}:
+        return None
+    return cleaned
+
+
+def _json_value(value):
+    if isinstance(value, (dict, list)):
+        return value
+    text = _text(value)
+    if text and text[:1] in {"{", "["}:
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _organizer(value):
+    parsed = _json_value(value)
+    if isinstance(parsed, dict):
+        for key in ("name", "organization_name", "organisation_name", "organizer_name", "display_name"):
+            label = _text(parsed.get(key))
+            if label:
+                return label
+        return None
+    return _text(value)
+
+
+def _location(value):
+    parsed = _json_value(value)
+    if isinstance(parsed, dict):
+        parts = []
+        for key in ("venue", "address", "district", "city", "state", "region", "country", "name", "location"):
+            item = parsed.get(key)
+            if isinstance(item, (dict, list)):
+                nested = _location(item)
+                if nested:
+                    parts.extend(part.strip() for part in nested.split(","))
+            else:
+                text = _text(item)
+                if text:
+                    parts.append(text)
+        return ", ".join(dict.fromkeys(parts)) or None
+    if isinstance(parsed, list):
+        parts = [_location(item) for item in parsed]
+        return ", ".join(dict.fromkeys(part for part in parts if part)) or None
+    return _text(value)
+
+
+def _date(value):
+    text = _text(value)
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text).isoformat()
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).isoformat()
+    except ValueError:
+        pass
+    for date_format in ("%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, date_format).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def _http_url(value):
+    text = _text(value)
+    if not text:
+        return None
+    parsed = urlparse(text)
+    return text if parsed.scheme in {"http", "https"} and parsed.netloc else None
+
+
+def _mode(value):
+    text = (_text(value) or "").lower()
+    if "hybrid" in text:
+        return "hybrid"
+    if any(term in text for term in ("online", "virtual", "remote")):
+        return "online"
+    if any(term in text for term in ("offline", "in-person", "in person", "on-campus", "on campus")):
+        return "offline"
+    return None
+
+
+def _prize_total(value):
+    text = _text(value)
+    if not text or not re.search(r"₹|\bINR\b|\bRs\.?", text, re.IGNORECASE):
+        return None
+    match = _money.fullmatch(text)
+    if not match:
+        return None
+    try:
+        amount = Decimal(match.group(1).replace(",", ""))
+    except InvalidOperation:
+        return None
+    return int(amount) if amount == amount.to_integral_value() else float(amount)
+
+
+def _numeric_amount(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        amount = Decimal(str(value).replace(",", "").strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not amount.is_finite() or amount < 0:
+        return None
+    return amount
+
+
+def _is_inr(currency):
+    text = (_text(currency) or "").lower().strip()
+    return text in {"inr", "₹", "rs", "rupee", "rupees", "fa-rupee", "indian rupee"}
+
+
+def _prize_details(value):
+    parsed = _json_value(value)
+    if isinstance(parsed, dict):
+        items = parsed.get("distribution") or parsed.get("prizes")
+        if isinstance(items, list):
+            parsed = items
+        else:
+            currency = parsed.get("currencyCode") or parsed.get("currency_code") or parsed.get("currency")
+            amount = _numeric_amount(parsed.get("total_prize_pool"))
+            if amount is not None and _is_inr(currency):
+                return (int(amount) if amount == amount.to_integral_value() else float(amount)), []
+    if isinstance(parsed, list):
+        distribution = []
+        total = Decimal(0)
+        all_inr_amounts_known = bool(parsed)
+        for award in parsed:
+            if not isinstance(award, dict):
+                all_inr_amounts_known = False
+                continue
+            currency = award.get("currencyCode") or award.get("currency_code") or award.get("currency")
+            amount = _numeric_amount(award.get("cash", award.get("amount", award.get("value"))))
+            if amount is None or not _is_inr(currency):
+                all_inr_amounts_known = False
+                continue
+            total += amount
+            if amount > 0:
+                distribution.append({
+                    "position": _text(award.get("rank") or award.get("position") or award.get("name")),
+                    "amount": int(amount) if amount == amount.to_integral_value() else float(amount),
+                })
+        total_value = int(total) if all_inr_amounts_known and total == total.to_integral_value() else float(total) if all_inr_amounts_known else None
+        return total_value, distribution
+    return _prize_total(value), []
+
+
+def _event_id(platform: str, event_url: str | None, external_id: str | None, title: str) -> str:
+    identity = event_url or external_id or title
+    digest = hashlib.sha256(f"{platform}|{identity}".encode("utf-8")).hexdigest()[:24]
+    return f"{platform}-{digest}"
+
+
+def _normalize_event(raw: dict) -> dict:
+    source_name = _text(raw.get("source")) or "Unknown"
+    platform = source_name.lower().replace(" ", "")
+    title = _text(raw.get("title")) or "Untitled hackathon"
+    event_url = _http_url(raw.get("event_url"))
+    external_id = _text(raw.get("external_id"))
+    start_date_text = _text(raw.get("start_date"))
+    event_end_date_text = _text(raw.get("event_end_date"))
+    registration_start_text = _text(raw.get("registration_start"))
+    deadline_text = _text(raw.get("registration_deadline"))
+    start_date = _date(start_date_text)
+    event_end_date = _date(event_end_date_text)
+    registration_start = _date(registration_start_text)
+    deadline = _date(deadline_text)
+    prize_text = _text(raw.get("prize"))
+    total_prize, distribution = _prize_details(raw.get("prize"))
+    organizer = _organizer(raw.get("organizer"))
+    location = _location(raw.get("location"))
+    team_size = _text(raw.get("team_size"))
+    prize_pool = {"total_prize_pool": total_prize, "distribution": distribution}
+    optional_fields = {
+        "organizer": organizer,
+        "location": location,
+        "team_size": team_size,
+        "registration_start": registration_start,
+        "registration_deadline": deadline,
+        "event_start_date": start_date,
+        "event_end_date": event_end_date,
+        "mode": _mode(raw.get("mode")),
+        "eligibility": _text(raw.get("eligibility")),
+        "total_prize_pool": total_prize,
+        "description": _text(raw.get("description")),
+        "event_url": event_url,
+    }
+    missing = [key for key, value in optional_fields.items() if value is None]
+    fields = [key for key, value in optional_fields.items() if value is not None]
+    return {
+        "id": _event_id(platform, event_url, external_id, title),
+        "title": title,
+        "platform": platform,
+        "external_id": external_id,
+        "mode": _mode(raw.get("mode")) or "",
+        "location": location,
+        "country": None,
+        "start_date": start_date,
+        "end_date": event_end_date,
+        "registration_end": deadline,
+        "url": event_url or "",
+        "event_url": event_url,
+        "event_start_date": start_date,
+        "event_start_date_text": start_date_text,
+        "event_end_date": event_end_date,
+        "event_end_date_text": event_end_date_text,
+        "registration_start": registration_start,
+        "registration_start_text": registration_start_text,
+        "registration_deadline": deadline,
+        "registration_deadline_text": deadline_text,
+        "organizer": organizer,
+        "organizer_name": organizer,
+        "team_size": team_size,
+        "eligibility": _text(raw.get("eligibility")),
+        "prize_pool": prize_pool,
+        "prize_pool_details": prize_pool,
+        "prize_pool_text": prize_text,
+        "prizes": [],
+        "description_text": _text(raw.get("description")),
+        "description_html": None,
+        "summary": None,
+        "sections": [],
+        "registration_url": None,
+        "source_url": event_url,
+        "source_updated_at": None,
+        "venue": None,
+        "address": None,
+        "city": None,
+        "state": None,
+        "latitude": None,
+        "longitude": None,
+        "map_url": None,
+        "min_team_size": None,
+        "max_team_size": None,
+        "participation_type": None,
+        "format": None,
+        "tags": [],
+        "fields_extracted": fields,
+        "fields_missing": missing,
+        "extraction_errors": [],
+        "extraction_status": "partial" if missing else "success",
+        "raw_data": raw,
+    }
+
+
+def _source_reports(generated_at: str) -> list[dict]:
+    reports = []
+    for key, name in SOURCE_NAMES.items():
+        info = scraper.SOURCE_STATUS.get(name, {"count": 0, "message": "No result recorded"})
+        message = str(info.get("message", ""))
+        count = int(info.get("count", 0))
+        failed = message.lower().startswith("failed:")
+        reports.append({
+            "platform": key,
+            "status": "failed" if failed else "success" if count else "empty",
+            "events_discovered": count,
+            "events_enriched": 0,
+            "failed_extractions": 0,
+            "error_message": message[7:].strip() if failed else None,
+            "duration_ms": 0,
+            "last_successful_sync": None if failed else generated_at,
+            "message": message,
+        })
+    return reports
+
+
+def _get_snapshot(force: bool = False) -> dict:
+    global _cache, _cache_created
+    if not force and _cache is not None and time.monotonic() - _cache_created < CACHE_TTL_SECONDS:
+        return _cache
+    with _cache_lock:
+        if not force and _cache is not None and time.monotonic() - _cache_created < CACHE_TTL_SECONDS:
+            return _cache
+        events = [_normalize_event(event) for event in scraper.scrape_all()]
+        generated_at = _now()
+        counts = {key: 0 for key in SOURCE_NAMES}
+        for event in events:
+            counts[event["platform"]] = counts.get(event["platform"], 0) + 1
+        _cache = {
+            "status": "success",
+            "count": len(events),
+            "data": events,
+            "platform_counts": counts,
+            "generated_at": generated_at,
+            "sources": _source_reports(generated_at),
+        }
+        _cache_created = time.monotonic()
+        return _cache
+
+
+@app.get("/health")
+def health():
+    return {"status": "healthy", "service": "python-hackathon-scraper"}
+
+
+@app.get("/api/v1/hackathons")
+def list_hackathons(
+    platform: str | None = Query(default=None),
+    mode: str | None = Query(default=None),
+    refresh: bool = Query(default=False),
+):
+    if platform:
+        unknown = [value.strip().lower() for value in platform.split(",") if value.strip().lower() not in VALID_PLATFORMS]
+        if unknown:
+            raise HTTPException(status_code=422, detail="Unsupported hackathon platform filter.")
+    if mode and mode.lower() not in {"online", "offline", "hybrid"}:
+        raise HTTPException(status_code=422, detail="Unsupported hackathon mode filter.")
+    snapshot = _get_snapshot(force=refresh)
+    selected_platforms = {value.strip().lower() for value in platform.split(",")} if platform else None
+    selected_mode = mode.lower() if mode else None
+    data = [
+        event for event in snapshot["data"]
+        if (selected_platforms is None or event["platform"] in selected_platforms)
+        and (selected_mode is None or event["mode"] == selected_mode)
+    ]
+    result = dict(snapshot)
+    result["count"] = len(data)
+    result["data"] = data
+    return result
+
+
+@app.get("/api/v1/hackathons/{event_id}")
+def get_hackathon(event_id: str):
+    for event in _get_snapshot()["data"]:
+        if event["id"] == event_id:
+            return {"status": "success", "data": event}
+    raise HTTPException(status_code=404, detail="Event not found.")
+
+
+@app.get("/api/v1/sources")
+def get_sources():
+    return {"status": "success", "data": _get_snapshot()["sources"]}
+
+
+@app.get("/api/v1/stats")
+def get_stats():
+    snapshot = _get_snapshot()
+    return {
+        "status": "success",
+        "count": snapshot["count"],
+        "platform_counts": snapshot["platform_counts"],
+        "sources": snapshot["sources"],
+        "generated_at": snapshot["generated_at"],
+    }

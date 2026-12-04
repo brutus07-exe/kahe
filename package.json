@@ -1,0 +1,29 @@
+{
+  "name": "kahe-hackathon-portal",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.28.0",
+  "scripts": {
+    "dev": "concurrently -k -n frontend,backend,scraper -c green,blue,yellow \"vite --host 0.0.0.0 --port 3000\" \"uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000 --reload\" \"pnpm run scraper\"",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0 --port 3000",
+    "api": "uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000 --reload",
+    "scraper": "python -m uvicorn service:app --app-dir services/hackathon-api/tools --host 127.0.0.1 --port 8080",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "concurrently": "latest",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "vite": "^6.0.7"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "4.3.4",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}
