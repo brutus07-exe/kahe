@@ -1,0 +1,5 @@
+# District lookup data provenance
+
+`india-states-districts-latest.json` is the state/district lookup snapshot from the MIT-licensed repository [KTBsomen/Indian-state-district-json](https://github.com/KTBsomen/Indian-state-district-json), pinned at commit `eca3f1febe35c7c5fc4c3c9bc78e3438529e4c80`. Its README says its data is extracted from the Government of India Integrated Government Online Directory: <https://igod.gov.in/sg/district/states>. The dataset and source repository license are included in `INDIA_DISTRICTS_LICENSE.txt`.
+
+At this pinned commit the JSON contains 36 state/UT entries and 784 district-name records. The Government of India's Local Government Directory reported 790 districts on 30 November 2026: <https://lgdirectory.gov.in/>. The snapshot therefore serves only as a conservative name lookup, not as proof of a complete current administrative directory. District matching is deterministic and explicitly limited; unmatched, ambiguous, and incomplete event locations remain **Location unverified**. Do not infer a district from online/remote/TBA values or from a state alone.
